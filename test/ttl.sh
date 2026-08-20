@@ -9,9 +9,9 @@ rm -rf "$T"; mkdir -p "$T"
 git init --bare -q "$T/remote.git"
 mkdir -p "$T/home/a/.config/gsync"
 age-keygen -o "$T/home/a/.config/gsync/key.age" 2>/dev/null; chmod 600 "$T/home/a/.config/gsync/key.age"
-mkdir -p "$T/seed"; cd "$T/seed"; git init -q -b main
+mkdir -p "$T/seed"; cd "$T/seed"; git init -q -b master
 printf '# r\n%s\n' "$(age-keygen -y "$T/home/a/.config/gsync/key.age")" > recipients.txt
-git add -A; git -c user.email=t@t -c user.name=t commit -qm init; git push -q "$T/remote.git" main
+git add -A; git -c user.email=t@t -c user.name=t commit -qm init; git push -q "$T/remote.git" master
 mkdir -p "$T/src"; echo payload > "$T/src/f.txt"
 
 as() { env GSYNC_CONFIG=/nonexistent GSYNC_REMOTE="$T/remote.git" \

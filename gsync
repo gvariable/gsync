@@ -177,11 +177,11 @@ cmd_push() {
         fi
     fi
 
-    # Recipient list is owner-controlled on main, so always read the fresh copy.
-    g fetch -q --depth=1 origin "+refs/heads/main:refs/gsync/main" 2>/dev/null \
-        || die "cannot fetch main from $GSYNC_REMOTE"
-    g cat-file blob refs/gsync/main:recipients.txt > "$tmp/recipients" 2>/dev/null \
-        || die "recipients.txt not found on main of $GSYNC_REPO"
+    # Recipient list is owner-controlled on master, so always read the fresh copy.
+    g fetch -q --depth=1 origin "+refs/heads/master:refs/gsync/master" 2>/dev/null \
+        || die "cannot fetch master from $GSYNC_REMOTE"
+    g cat-file blob refs/gsync/master:recipients.txt > "$tmp/recipients" 2>/dev/null \
+        || die "recipients.txt not found on master of $GSYNC_REPO"
     count=$(grep -vcE '^[[:space:]]*(#|$)' "$tmp/recipients" || true)
     [ "${count:-0}" -gt 0 ] || die "recipients.txt has no keys; nobody could decrypt this"
     # age rejects trailing comments, and the resulting error is cryptic.
@@ -333,7 +333,7 @@ cmd_doctor() {
     done
 }
 
-# ---------------------------------------------------------------- main
+# ---------------------------------------------------------------- master
 
 usage() {
     cat >&2 <<'EOF'

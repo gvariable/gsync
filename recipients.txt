@@ -3,11 +3,11 @@
 # One age public key per line. Comments must be on their own line:
 # age does NOT accept trailing comments, so "age1xxx  # alice" fails to parse.
 #
-# Add someone: append their key (from their `gsync init`) and push to main.
-# Revoke someone: delete their line and push to main. Takes effect on the next
+# Add someone: append their key (from their `gsync init`) and push to master.
+# Revoke someone: delete their line and push to master. Takes effect on the next
 # push. They can still decrypt anything already pushed - those bytes are public.
 #
-# This file is read from main on every push, so changes need no coordination.
+# This file is read from master on every push, so changes need no coordination.
 
 
 # gpl

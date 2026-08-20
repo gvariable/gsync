@@ -1,6 +1,6 @@
 # gsync
 
-内网只能访问 public GitHub，没有别的公网出口。gsync 拿一个 public repo 的分支当中转：公网侧 `gsync push` 把目录打包加密推到 `scratch` 分支，内网侧 `gsync pull` 拉下来解密展开，`--ttl` 到期（默认 10 分钟）自动删掉该分支。内容端到端加密，每个 collaborator 一对[age](https://github.com/FiloSottile/age) 密钥，公钥列在 `main:recipients.txt`，push 时一次加密给列表里所有人，各人用自己的私钥解，加人删人推一次 main 就生效。删分支不等于内容消失，见文末[安全模型](#安全模型)。
+内网只能访问 public GitHub，没有别的公网出口。gsync 拿一个 public repo 的分支当中转：公网侧 `gsync push` 把目录打包加密推到 `scratch` 分支，内网侧 `gsync pull` 拉下来解密展开，`--ttl` 到期（默认 10 分钟）自动删掉该分支。内容端到端加密，每个 collaborator 一对[age](https://github.com/FiloSottile/age) 密钥，公钥列在 `master:recipients.txt`，push 时一次加密给列表里所有人，各人用自己的私钥解，加人删人推一次 master 就生效。删分支不等于内容消失，见文末[安全模型](#安全模型)。
 
 
 ## Setup
@@ -10,7 +10,7 @@
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/gvariable/gsync/main/gsync -o ~/.local/bin/gsync
+curl -fsSL https://raw.githubusercontent.com/gvariable/gsync/master/gsync -o ~/.local/bin/gsync
 chmod +x ~/.local/bin/gsync
 brew install age            # 或 apt/dnf install age
 gsync init
@@ -19,12 +19,12 @@ gsync init
 `gsync init` 生成一对 age 密钥：
 
 - **私钥** `~/.config/gsync/key.age`（0600）。只留本机，不提交、不外传。
-- **公钥** `age1...` 加到 `main:recipients.txt` 之后，就可以使用 `gsync pull` 解密了。
+- **公钥** `age1...` 加到 `master:recipients.txt` 之后，就可以使用 `gsync pull` 解密了。
 
 owner 一次性做的：
 
-1. public repo，`gsync` / `recipients.txt` / `README.md` 推到 `main`
-2. `main` ruleset：restrict updates + deletions、block force push，bypass 只放自己
+1. public repo，`gsync` / `recipients.txt` / `README.md` 推到 `master`
+2. `master` ruleset：restrict updates + deletions、block force push，bypass 只放自己
 3. 加 collaborator（write）
 4. 收公钥进 `recipients.txt`（**注释单独成行**，age 不接受 `age1xxx # alice` 这种行尾注释）
 

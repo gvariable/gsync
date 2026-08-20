@@ -37,11 +37,11 @@ setup() {
         chmod 600 "$T/home/$u/.config/gsync/key.age"
     done
 
-    mkdir -p "$T/seed"; cd "$T/seed"; git init -q -b main
+    mkdir -p "$T/seed"; cd "$T/seed"; git init -q -b master
     write_recipients alice bob carol
     cp "$G" .
     git add -A; git -c user.email=t@t -c user.name=t commit -qm init
-    git push -q "$T/remote.git" main
+    git push -q "$T/remote.git" master
     cd "$T"
 
     mkdir -p "$T/src/sub"
@@ -61,7 +61,7 @@ write_recipients() {
     ( cd "$T/seed"
       git add -A
       git -c user.email=t@t -c user.name=t commit -qm "recipients: $*" >/dev/null 2>&1 || true
-      git push -q "$T/remote.git" main )
+      git push -q "$T/remote.git" master )
 }
 
 # ---------------------------------------------------------------- tests
@@ -144,10 +144,10 @@ if [ -z "$(ls -A "$T/d-tamper" 2>/dev/null)" ]; then ok "dest untouched after fa
 
 head_ "9. GSYNC_BRANCH redirects to another branch without disturbing the default"
 as alice push --ttl 0 --force "$T/src" >/dev/null 2>&1
-main_sha=$(branch_sha)
+master_sha=$(branch_sha)
 GSYNC_BRANCH=scratch2 as alice push --ttl 0 --force "$T/src/a.txt" >/dev/null 2>&1
 [ -n "$(branch_sha scratch2)" ] && ok "alternate branch created" || bad "alternate branch missing"
-check "$(branch_sha)" "$main_sha" "default branch untouched"
+check "$(branch_sha)" "$master_sha" "default branch untouched"
 rm -rf "$T/d-alt"; mkdir -p "$T/d-alt"
 GSYNC_BRANCH=scratch2 as bob pull "$T/d-alt" >/dev/null 2>&1
 [ -f "$T/d-alt/a.txt" ] && ok "alternate branch pulls" || bad "alternate branch pull failed"
@@ -157,7 +157,7 @@ check "$(branch_sha scratch2)" "" "clear removes only that branch"
 head_ "10. malformed recipients.txt gives an actionable error"
 ( cd "$T/seed"
   printf '# gsync\n%s  # alice trailing comment\n' "$(age-keygen -y "$T/home/alice/.config/gsync/key.age")" > recipients.txt
-  git add -A; git -c user.email=t@t -c user.name=t commit -qm bad >/dev/null; git push -q "$T/remote.git" main )
+  git add -A; git -c user.email=t@t -c user.name=t commit -qm bad >/dev/null; git push -q "$T/remote.git" master )
 err=$(as alice push --ttl 0 --force "$T/src/a.txt" 2>&1 || true)
 if printf '%s' "$err" | grep -q 'trailing comments'; then ok "explains the trailing-comment rule"; else bad "unhelpful error: $err"; fi
 write_recipients alice bob carol
@@ -187,7 +187,7 @@ as bob pull "$T/d-multi" >/dev/null 2>&1
 [ -f "$T/d-multi/z.txt" ] && ok "plain file arg landed alongside" || bad "missing z.txt"
 
 head_ "14. dangerous branch names are refused"
-for b in main master HEAD refs/heads/x; do
+for b in master master HEAD refs/heads/x; do
     err=$(GSYNC_BRANCH="$b" as alice push --ttl 0 "$T/src/a.txt" 2>&1 || true)
     if printf '%s' "$err" | grep -qE 'refusing|not a full ref'; then
         ok "GSYNC_BRANCH=$b refused"
