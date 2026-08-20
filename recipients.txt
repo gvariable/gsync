@@ -14,5 +14,5 @@
 age1kl5u9uvdtn04nj7ykgc98rtde2dv32csfzttv8wl09lm9dl00sqq8y38tm
 
 # gpl-linux-dev
-age1v8rnp8enkvct373j6fcetcenyrgy6qym8azzdvfkxq4yfsjv948s99wncy
+age1v8rnp8enkvct373j6fcetcenvrgv6qym8azzdvfkxq4yfsjv948s99wncy
 
