@@ -1,0 +1,368 @@
+#!/bin/sh
+# gsync - one-shot relay from the public internet into an air-gapped network,
+# using a public GitHub repo as the transport.
+#
+# Everything pushed here is PERMANENTLY PUBLIC. Deleting a branch does not
+# remove the objects. Confidentiality comes from age encryption, nothing else.
+
+set -eu
+
+VERSION="0.1.0"
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+
+die() { printf 'gsync: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------- config
+
+CONFIG="${GSYNC_CONFIG:-$HOME/.config/gsync/config}"
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+: "${GSYNC_REPO:=gvariable/gsync}"
+: "${GSYNC_REMOTE:=https://github.com/${GSYNC_REPO}}"
+: "${GSYNC_IDENTITY:=$HOME/.config/gsync/key.age}"
+: "${GSYNC_CACHE:=$HOME/.cache/gsync/repo}"
+: "${GSYNC_TTL:=10m}"
+: "${GSYNC_BRANCH:=scratch}"
+
+# GitHub hard-rejects blobs over 100MB; stop well short of it.
+MAX_BYTES=94371840
+
+# Unlikely to collide with a real path or option.
+SENTINEL="--gsync-argv-end--"
+
+# ---------------------------------------------------------------- helpers
+
+g() { git --git-dir="$CACHE_DIR" "$@"; }
+
+setup_cache() {
+    CACHE_DIR="$GSYNC_CACHE"
+    if [ ! -d "$CACHE_DIR" ]; then
+        mkdir -p "$(dirname "$CACHE_DIR")"
+        git init --bare -q "$CACHE_DIR"
+    fi
+    if g remote get-url origin >/dev/null 2>&1; then
+        g remote set-url origin "$GSYNC_REMOTE"
+    else
+        g remote add origin "$GSYNC_REMOTE"
+    fi
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "$1 not found. See README for install steps."
+}
+
+mktmp() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/gsync.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT INT TERM
+}
+
+# Seconds from 10m / 2h / 300s / 300.
+parse_ttl() {
+    case "$1" in
+        *[0-9]s) n=${1%s}; m=1 ;;
+        *[0-9]m) n=${1%m}; m=60 ;;
+        *[0-9]h) n=${1%h}; m=3600 ;;
+        *[0-9])  n=$1;     m=1 ;;
+        *) die "bad --ttl value: $1 (use 30s, 10m, 2h, or 0)" ;;
+    esac
+    case "$n" in *[!0-9]*) die "bad --ttl value: $1" ;; esac
+    echo $((n * m))
+}
+
+human_ago() {
+    s=$1
+    if [ "$s" -lt 60 ]; then echo "${s}s"
+    elif [ "$s" -lt 3600 ]; then echo "$((s / 60))m"
+    else echo "$((s / 3600))h$(((s % 3600) / 60))m"
+    fi
+}
+
+# Run a command fully detached, surviving terminal exit. macOS has no setsid.
+detach() {
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$@" </dev/null >/dev/null 2>&1 &
+    else
+        ( "$@" </dev/null >/dev/null 2>&1 & ) &
+    fi
+}
+
+check_branch() {
+    case "$1" in
+        "") die "empty branch name" ;;
+        main|master|HEAD) die "refusing to use '$1' as a transfer branch" ;;
+        refs/*) die "pass a branch name, not a full ref: $1" ;;
+    esac
+}
+
+# sha of the branch on the remote, empty when it is gone.
+remote_sha() {
+    g ls-remote origin "refs/heads/$1" 2>/dev/null | cut -f1
+}
+
+# Fetch the branch tip without its payload blob, then print its commit time.
+remote_ctime() {
+    g fetch -q --depth=1 --filter=blob:none origin "+refs/heads/$1:refs/gsync/tip" 2>/dev/null \
+        || g fetch -q --depth=1 origin "+refs/heads/$1:refs/gsync/tip" 2>/dev/null \
+        || return 1
+    g log -1 --format=%ct refs/gsync/tip
+}
+
+# ---------------------------------------------------------------- init
+
+cmd_init() {
+    need age-keygen
+    mkdir -p "$(dirname "$GSYNC_IDENTITY")"
+    if [ -f "$GSYNC_IDENTITY" ]; then
+        note "identity already exists: $GSYNC_IDENTITY"
+    else
+        (umask 077; age-keygen -o "$GSYNC_IDENTITY" 2>/dev/null)
+        chmod 600 "$GSYNC_IDENTITY"
+        note "created identity: $GSYNC_IDENTITY"
+    fi
+
+    if [ ! -f "$CONFIG" ]; then
+        mkdir -p "$(dirname "$CONFIG")"
+        cat > "$CONFIG" <<EOF
+# gsync config. Environment variables take precedence over these defaults.
+: "\${GSYNC_REPO:=$GSYNC_REPO}"
+: "\${GSYNC_TTL:=$GSYNC_TTL}"
+: "\${GSYNC_IDENTITY:=$GSYNC_IDENTITY}"
+EOF
+        note "created config:   $CONFIG"
+    fi
+
+    note ""
+    note "Send this public key to the repo owner, to be added to recipients.txt:"
+    age-keygen -y "$GSYNC_IDENTITY"
+}
+
+# ---------------------------------------------------------------- push
+
+cmd_push() {
+    force=0; ttl="$GSYNC_TTL"; branch="$GSYNC_BRANCH"
+
+    # Rotate non-option args past a sentinel so options and paths may interleave.
+    set -- "$@" "$SENTINEL"
+    while [ "$1" != "$SENTINEL" ]; do
+        case "$1" in
+            -f|--force) force=1; shift ;;
+            --ttl) [ "$2" != "$SENTINEL" ] || die "--ttl needs a value"; ttl="$2"; shift 2 ;;
+            --ttl=*) ttl="${1#--ttl=}"; shift ;;
+            -*) die "unknown option: $1" ;;
+            *) set -- "$@" "$1"; shift ;;
+        esac
+    done
+    shift
+    [ $# -gt 0 ] || die "nothing to push. Usage: gsync push [--ttl 10m] [--force] <path>..."
+
+    need git; need tar; need age
+    secs=$(parse_ttl "$ttl")
+    check_branch "$branch"
+    setup_cache
+    mktmp
+
+    for p in "$@"; do
+        [ -e "$p" ] || die "no such path: $p"
+    done
+
+    # Refuse to clobber a branch that still holds unexpired content.
+    if [ "$force" -eq 0 ] && [ -n "$(remote_sha "$branch")" ]; then
+        if ct=$(remote_ctime "$branch"); then
+            age_s=$(( $(date +%s) - ct ))
+            [ "$age_s" -lt 0 ] && age_s=0
+            if [ "$secs" -gt 0 ] && [ "$age_s" -lt "$secs" ]; then
+                die "$branch holds content pushed $(human_ago "$age_s") ago (ttl $ttl). Use --force to overwrite."
+            fi
+        fi
+    fi
+
+    # Recipient list is owner-controlled on main, so always read the fresh copy.
+    g fetch -q --depth=1 origin "+refs/heads/main:refs/gsync/main" 2>/dev/null \
+        || die "cannot fetch main from $GSYNC_REMOTE"
+    g cat-file blob refs/gsync/main:recipients.txt > "$tmp/recipients" 2>/dev/null \
+        || die "recipients.txt not found on main of $GSYNC_REPO"
+    count=$(grep -vcE '^[[:space:]]*(#|$)' "$tmp/recipients" || true)
+    [ "${count:-0}" -gt 0 ] || die "recipients.txt has no keys; nobody could decrypt this"
+    # age rejects trailing comments, and the resulting error is cryptic.
+    bad=$(grep -nvE '^[[:space:]]*(#|$)|^(age1[0-9a-z]+|ssh-(rsa|ed25519) )[^#]*$' "$tmp/recipients" | head -1 || true)
+    [ -z "$bad" ] || die "recipients.txt line ${bad%%:*} is malformed: '${bad#*:}'
+       age accepts one key per line and no trailing comments; put comments on their own line."
+
+    # tar takes each path relative to its own parent: -C <dir> <base> ...
+    keep=$#
+    for p in "$@"; do
+        set -- "$@" -C "$(dirname "$p")" "$(basename "$p")"
+    done
+    shift "$keep"
+
+    COPYFILE_DISABLE=1 tar -czf "$tmp/t.tgz" "$@" || die "tar failed"
+    age -R "$tmp/recipients" -o "$tmp/p" "$tmp/t.tgz" || die "age encryption failed"
+
+    size=$(wc -c < "$tmp/p" | tr -d ' ')
+    [ "$size" -le "$MAX_BYTES" ] \
+        || die "payload is ${size} bytes, over the $((MAX_BYTES / 1048576))MB limit (GitHub rejects blobs above 100MB)"
+
+    blob=$(g hash-object -w "$tmp/p")
+    tree=$(printf '100644 blob %s\tp\n' "$blob" | g mktree)
+    commit=$(GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@x \
+             GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@x \
+             g commit-tree "$tree" -m x)
+    g push -q --force origin "$commit:refs/heads/$branch" || die "push failed"
+
+    note "pushed $(( (size + 1023) / 1024 ))KB to $GSYNC_REPO $branch, encrypted to $count recipient(s)"
+    if [ "$secs" -gt 0 ]; then
+        detach sh -c 'sleep "$1"; exec "$2" _reap "$3" "$4"' sh "$secs" "$SELF" "$branch" "$commit"
+        note "auto-clear in $ttl"
+    fi
+    note "pull with: gsync pull [dest]"
+}
+
+# ---------------------------------------------------------------- pull
+
+cmd_pull() {
+    branch="$GSYNC_BRANCH"
+    dest=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --) shift ;;
+            -*) die "unknown option: $1" ;;
+            *) dest="$1"; shift ;;
+        esac
+    done
+    dest="${dest:-.}"
+
+    need git; need tar; need age
+    [ -f "$GSYNC_IDENTITY" ] || die "no identity at $GSYNC_IDENTITY. Run: gsync init"
+    check_branch "$branch"
+    mktmp
+
+    # A throwaway repo: pull needs no local state and no credentials.
+    git init --bare -q "$tmp/r"
+    git -C "$tmp/r" fetch -q --depth=1 "$GSYNC_REMOTE" "+refs/heads/$branch:refs/heads/s" 2>/dev/null \
+        || die "$branch is empty or unreachable"
+    git -C "$tmp/r" cat-file blob refs/heads/s:p > "$tmp/p" 2>/dev/null \
+        || die "$branch has no payload"
+
+    # Decrypt to a file first: a failure here must not reach tar or touch dest.
+    age -d -i "$GSYNC_IDENTITY" -o "$tmp/t.tgz" "$tmp/p" \
+        || die "decryption failed. Either this was not encrypted to your key, or it is corrupt."
+
+    mkdir -p "$dest"
+    tar -C "$dest" -xzf "$tmp/t.tgz" || die "extraction failed"
+    note "pulled into $dest"
+}
+
+# ---------------------------------------------------------------- status
+
+cmd_status() {
+    branch="$GSYNC_BRANCH"
+    [ $# -eq 0 ] || die "usage: gsync status"
+    need git
+    check_branch "$branch"
+    setup_cache
+    sha=$(remote_sha "$branch")
+    if [ -z "$sha" ]; then
+        note "$branch is empty"
+        return 0
+    fi
+    short=$(printf '%s' "$sha" | cut -c1-7)
+    if ct=$(remote_ctime "$branch"); then
+        note "$branch holds content pushed $(human_ago "$(( $(date +%s) - ct ))") ago ($short)"
+    else
+        note "$branch holds content ($short)"
+    fi
+}
+
+# ---------------------------------------------------------------- clear
+
+cmd_clear() {
+    branch="$GSYNC_BRANCH"
+    [ $# -eq 0 ] || die "usage: gsync clear"
+    need git
+    check_branch "$branch"
+    setup_cache
+    [ -n "$(remote_sha "$branch")" ] || { note "$branch is already empty"; return 0; }
+    g push -q origin --delete "$branch" || die "could not delete $branch"
+    note "cleared $branch"
+}
+
+# Internal: only delete the branch if it still points at our own commit, so a
+# scheduled clear never eats content someone else pushed in the meantime.
+cmd_reap() {
+    branch="$1"; expect="$2"
+    setup_cache
+    [ "$(remote_sha "$branch")" = "$expect" ] || exit 0
+    g push -q origin --delete "$branch" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------- doctor
+
+cmd_doctor() {
+    note "gsync $VERSION"
+    note "repo:     $GSYNC_REPO"
+    note "remote:   $GSYNC_REMOTE"
+    note "identity: $GSYNC_IDENTITY$([ -f "$GSYNC_IDENTITY" ] && echo "" || echo "  (MISSING - run: gsync init)")"
+    note ""
+    note "dependencies:"
+    for t in git tar gzip age age-keygen curl; do
+        if p=$(command -v "$t" 2>/dev/null); then
+            printf '  %-11s %s\n' "$t" "$p" >&2
+        else
+            printf '  %-11s MISSING\n' "$t" >&2
+        fi
+    done
+    note ""
+    note "connectivity (A is required; the rest are informational):"
+    if git ls-remote https://github.com/git/git >/dev/null 2>&1; then
+        printf '  %-3s %-18s %s\n' "A" "git over HTTPS" "OK" >&2
+    else
+        printf '  %-3s %-18s %s\n' "A" "git over HTTPS" "FAILED - gsync cannot work without this" >&2
+    fi
+    for probe in \
+        "B|raw CDN|https://raw.githubusercontent.com/git/git/master/README.md" \
+        "C|codeload tarball|https://codeload.github.com/git/git/tar.gz/refs/heads/master" \
+        "D|release asset|https://github.com/cli/cli/releases/download/v2.40.0/gh_2.40.0_linux_amd64.tar.gz"
+    do
+        id=${probe%%|*}; rest=${probe#*|}; label=${rest%%|*}; url=${rest#*|}
+        if curl -sfIL --max-time 15 "$url" >/dev/null 2>&1; then
+            printf '  %-3s %-18s %s\n' "$id" "$label" "OK" >&2
+        else
+            printf '  %-3s %-18s %s\n' "$id" "$label" "blocked" >&2
+        fi
+    done
+}
+
+# ---------------------------------------------------------------- main
+
+usage() {
+    cat >&2 <<'EOF'
+gsync - one-shot relay into an air-gapped network via a public GitHub repo
+
+  gsync init                                    generate an age identity, print your public key
+  gsync push [--ttl 10m] [-f] <path>...         encrypt and push
+  gsync pull [dest]                             fetch, decrypt, extract (default: .)
+  gsync status                                  what is currently on the branch
+  gsync clear                                   delete the branch
+  gsync doctor                                  check dependencies and connectivity
+
+Everything pushed is permanently public. Deleting a branch does not remove the
+objects from GitHub. Encryption is the only thing protecting the content.
+EOF
+    exit 1
+}
+
+[ $# -gt 0 ] || usage
+sub="$1"; shift
+case "$sub" in
+    init)    cmd_init "$@" ;;
+    push)    cmd_push "$@" ;;
+    pull)    cmd_pull "$@" ;;
+    status)  cmd_status "$@" ;;
+    clear)   cmd_clear "$@" ;;
+    doctor)  cmd_doctor "$@" ;;
+    _reap)   cmd_reap "$@" ;;
+    -h|--help|help) usage ;;
+    --version) echo "$VERSION" ;;
+    *) die "unknown command: $sub (try: gsync --help)" ;;
+esac
