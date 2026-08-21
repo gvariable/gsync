@@ -108,6 +108,60 @@ remote_ctime() {
     g log -1 --format=%ct refs/gsync/tip
 }
 
+# Print the Git worktree containing a path, or nothing when the path is not
+# inside a Git worktree.  Keep this separate from the cache repository used by
+# the transport itself.
+git_root_for() {
+    p=$1
+    if [ -d "$p" ]; then
+        probe=$(cd "$p" 2>/dev/null && pwd -P) || return 0
+    else
+        probe_dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 0
+        probe=$probe_dir
+    fi
+    git -C "$probe" rev-parse --show-toplevel 2>/dev/null || true
+}
+
+# Add one Git input path to an uncompressed tar archive.  Git emits paths
+# relative to the worktree root; rewrite them relative to the input path while
+# adding the same top-level basename that the old direct-tar path used.
+git_add_to_tar() {
+    root=$1; rel=$2; path=$3; archive=$4; include_ignored=$5
+    parent=$(dirname "$path")
+    base=$(basename "$path")
+    [ -d "$path" ] && is_dir=1 || is_dir=0
+    if [ "$include_ignored" -eq 1 ]; then
+        git -C "$root" ls-files -co -z -- "$rel"
+    else
+        git -C "$root" ls-files -co --exclude-standard -z -- "$rel"
+    fi | xargs -0 sh -c '
+        archive=$1; root=$2; selected=$3; base=$4; parent=$5; is_dir=$6
+        shift 6
+        for f do
+            if [ "$selected" = . ]; then
+                child=$f
+            else
+                case "$f" in
+                    "$selected") child=$(basename "$f") ;;
+                    ${selected}/*) child=${f#"$selected"/} ;;
+                    *) continue ;;
+                esac
+            fi
+            # A deleted index entry is not part of the current filesystem
+            # snapshot.  Keep dangling symlinks, which test -e excludes.
+            [ -e "$root/$f" ] || [ -L "$root/$f" ] || continue
+            if [ "$is_dir" -eq 1 ]; then
+                archive_path="$base/$child"
+            else
+                archive_path=$base
+            fi
+            if [ -f "$archive" ]; then mode=-r; else mode=-c; fi
+            COPYFILE_DISABLE=1 tar "$mode" -f "$archive" -C "$parent" "$archive_path" || exit 1
+        done
+    ' sh "$archive" "$root" "$rel" "$base" "$parent" "$is_dir" \
+        || die "could not add Git files to archive"
+}
+
 # ---------------------------------------------------------------- init
 
 cmd_init() {
@@ -140,13 +194,14 @@ EOF
 # ---------------------------------------------------------------- push
 
 cmd_push() {
-    force=0; ttl="$GSYNC_TTL"; branch="$GSYNC_BRANCH"
+    force=0; ttl="$GSYNC_TTL"; branch="$GSYNC_BRANCH"; include_ignored=0
 
     # Rotate non-option args past a sentinel so options and paths may interleave.
     set -- "$@" "$SENTINEL"
     while [ "$1" != "$SENTINEL" ]; do
         case "$1" in
             -f|--force) force=1; shift ;;
+            --include-ignored) include_ignored=1; shift ;;
             --ttl) [ "$2" != "$SENTINEL" ] || die "--ttl needs a value"; ttl="$2"; shift 2 ;;
             --ttl=*) ttl="${1#--ttl=}"; shift ;;
             -*) die "unknown option: $1" ;;
@@ -156,7 +211,7 @@ cmd_push() {
     shift
     [ $# -gt 0 ] || die "nothing to push. Usage: gsync push [--ttl 10m] [--force] <path>..."
 
-    need git; need tar; need age
+    need git; need tar; need xargs; need gzip; need age
     secs=$(parse_ttl "$ttl")
     check_branch "$branch"
     setup_cache
@@ -189,14 +244,40 @@ cmd_push() {
     [ -z "$bad" ] || die "recipients.txt line ${bad%%:*} is malformed: '${bad#*:}'
        age accepts one key per line and no trailing comments; put comments on their own line."
 
-    # tar takes each path relative to its own parent: -C <dir> <base> ...
+    # Build an uncompressed archive incrementally.  Git's NUL list is consumed
+    # by xargs -0, while tar only receives ordinary argv paths.  This avoids
+    # GNU-only tar file-list behavior and works with GNU tar and bsdtar.
+    raw="$tmp/t.tar"
     keep=$#
     for p in "$@"; do
-        set -- "$@" -C "$(dirname "$p")" "$(basename "$p")"
+        root=$(git_root_for "$p")
+        if [ -n "$root" ]; then
+            if [ -d "$p" ]; then
+                abs=$(cd "$p" && pwd -P)
+            else
+                abs_dir=$(cd "$(dirname "$p")" && pwd -P)
+                abs="$abs_dir/$(basename "$p")"
+            fi
+            case "$abs" in
+                "$root") rel=. ;;
+                "$root"/*) rel=${abs#"$root"/} ;;
+                *) root= ;;
+            esac
+        fi
+
+        if [ -n "$root" ]; then
+            git_add_to_tar "$root" "$rel" "$p" "$raw" "$include_ignored"
+        else
+            # tar takes each direct path relative to its own parent.
+            if [ -f "$raw" ]; then mode=-r; else mode=-c; fi
+            COPYFILE_DISABLE=1 tar "$mode" -f "$raw" -C "$(dirname "$p")" "$(basename "$p")" \
+                || die "tar failed"
+        fi
     done
     shift "$keep"
 
-    COPYFILE_DISABLE=1 tar -czf "$tmp/t.tgz" "$@" || die "tar failed"
+    [ -f "$raw" ] || tar -cf "$raw" -T /dev/null || die "tar failed"
+    COPYFILE_DISABLE=1 gzip -c "$raw" > "$tmp/t.tgz" || die "gzip failed"
     age -R "$tmp/recipients" -o "$tmp/p" "$tmp/t.tgz" || die "age encryption failed"
 
     size=$(wc -c < "$tmp/p" | tr -d ' ')
@@ -305,7 +386,7 @@ cmd_doctor() {
     note "identity: $GSYNC_IDENTITY$([ -f "$GSYNC_IDENTITY" ] && echo "" || echo "  (MISSING - run: gsync init)")"
     note ""
     note "dependencies:"
-    for t in git tar gzip age age-keygen curl; do
+    for t in git tar gzip xargs age age-keygen curl; do
         if p=$(command -v "$t" 2>/dev/null); then
             printf '  %-11s %s\n' "$t" "$p" >&2
         else
@@ -340,7 +421,7 @@ usage() {
 gsync - one-shot relay into an air-gapped network via a public GitHub repo
 
   gsync init                                    generate an age identity, print your public key
-  gsync push [--ttl 10m] [-f] <path>...         encrypt and push
+  gsync push [--ttl 10m] [-f] [--include-ignored] <path>...  encrypt and push
   gsync pull [dest]                             fetch, decrypt, extract (default: .)
   gsync status                                  what is currently on the branch
   gsync clear                                   delete the branch

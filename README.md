@@ -6,7 +6,7 @@
 ## Setup
 
 
-安装 `gsync` sh 脚本以及依赖 `git`/`tar`/`gzip` + `age`：
+安装 `gsync` sh 脚本以及依赖 `git`/`tar`/`gzip`/`xargs` + `age`：
 
 ```sh
 mkdir -p ~/.local/bin
@@ -31,7 +31,7 @@ owner 一次性做的：
 ## 用法
 
 ```sh
-gsync push ./tree                      # 公网侧
+gsync push ./tree                      # 公网侧，Git 工作树中的 ignored 文件默认排除
 # pushed 12KB to gvariable/gsync scratch, encrypted to 3 recipient(s)
 # auto-clear in 10m
 
@@ -40,7 +40,7 @@ gsync pull ~/work                         # 内网侧
 ```
 
 ```sh
-gsync push [--ttl 10m] [-f] <path>...
+gsync push [--ttl 10m] [-f] [--include-ignored] <path>...
 gsync pull [dest]
 gsync status        # 查看分支状态
 gsync clear         # 立即删掉分支
@@ -50,6 +50,8 @@ gsync doctor        # 依赖检测
 所有传输走同一条分支 `scratch`。上面还有未过期内容时 push 被拒，`-f` 覆盖。上限 90MB。
 
 配置 `~/.config/gsync/config`（`init` 生成）：`GSYNC_REPO` / `GSYNC_TTL` / `GSYNC_IDENTITY`， 另认 `GSYNC_REMOTE`、`GSYNC_CACHE`、`GSYNC_BRANCH`，环境变量优先。
+
+如果待推送路径位于 Git 工作树内，`push` 默认使用 Git 的标准 ignore 规则（`.gitignore`、`.git/info/exclude` 和全局 excludes），但 tracked 文件仍会被包含。使用 `--include-ignored` 可把 ignored 文件也纳入。非 Git 路径保持原有的原样打包行为。
 
 
 ## 实现

@@ -186,7 +186,44 @@ as bob pull "$T/d-multi" >/dev/null 2>&1
 [ -f "$T/d-multi/two dir/y file.txt" ] && ok "spaces survive in dir and file names" || bad "missing 'two dir/y file.txt'"
 [ -f "$T/d-multi/z.txt" ] && ok "plain file arg landed alongside" || bad "missing z.txt"
 
-head_ "14. dangerous branch names are refused"
+head_ "14. Git ignore filtering and include-ignored"
+mkdir -p "$T/git-tree/keep" "$T/git-tree/cache"
+printf 'kept\n' > "$T/git-tree/keep/kept.txt"
+newline_name=$(printf 'keep/newline\nname.txt')
+printf 'newline\n' > "$T/git-tree/$newline_name"
+printf 'ignored\n' > "$T/git-tree/cache/ignored file.txt"
+printf 'tracked ignored\n' > "$T/git-tree/cache/tracked.txt"
+printf 'cache/\n' > "$T/git-tree/.gitignore"
+printf 'local-only\n' > "$T/git-tree/local-only.txt"
+( cd "$T/git-tree"
+  git init -q
+  printf 'local-only.txt\n' >> .git/info/exclude
+  git add .gitignore keep
+  git add -f cache/tracked.txt
+  git -c user.email=t@t -c user.name=t commit -qm init )
+as alice push --ttl 0 --force "$T/git-tree" >/dev/null 2>&1
+rm -rf "$T/d-git-default"; mkdir -p "$T/d-git-default"
+as bob pull "$T/d-git-default" >/dev/null 2>&1
+[ -f "$T/d-git-default/git-tree/keep/kept.txt" ] && ok "Git tracked and unignored files included" || bad "Git default files missing"
+[ -f "$T/d-git-default/git-tree/cache/tracked.txt" ] && ok "tracked ignored file included" || bad "tracked ignored file missing"
+[ -f "$T/d-git-default/git-tree/$newline_name" ] && ok "newline filename survives Git manifest" || bad "newline filename missing"
+[ ! -e "$T/d-git-default/git-tree/cache/ignored file.txt" ] && ok "ignored file excluded by default" || bad "ignored file was included"
+[ ! -e "$T/d-git-default/git-tree/local-only.txt" ] && ok "info/exclude file excluded" || bad "info/exclude file was included"
+[ ! -e "$T/d-git-default/git-tree/.git/HEAD" ] && ok ".git metadata excluded" || bad ".git metadata leaked"
+
+as alice push --ttl 0 --force --include-ignored "$T/git-tree" >/dev/null 2>&1
+rm -rf "$T/d-git-all"; mkdir -p "$T/d-git-all"
+as bob pull "$T/d-git-all" >/dev/null 2>&1
+[ -f "$T/d-git-all/git-tree/cache/ignored file.txt" ] && ok "--include-ignored includes ignored files" || bad "--include-ignored omitted ignored file"
+[ -f "$T/d-git-all/git-tree/local-only.txt" ] && ok "--include-ignored includes info/exclude file" || bad "--include-ignored omitted info/exclude file"
+[ ! -e "$T/d-git-all/git-tree/.git/HEAD" ] && ok "--include-ignored still excludes .git" || bad "--include-ignored leaked .git"
+
+as alice push --ttl 0 --force "$T/git-tree/keep" >/dev/null 2>&1
+rm -rf "$T/d-git-sub"; mkdir -p "$T/d-git-sub"
+as bob pull "$T/d-git-sub" >/dev/null 2>&1
+[ -f "$T/d-git-sub/keep/kept.txt" ] && ok "Git subdirectory keeps basename layout" || bad "Git subdirectory layout changed"
+
+head_ "15. dangerous branch names are refused"
 for b in master master HEAD refs/heads/x; do
     err=$(GSYNC_BRANCH="$b" as alice push --ttl 0 "$T/src/a.txt" 2>&1 || true)
     if printf '%s' "$err" | grep -qE 'refusing|not a full ref'; then
@@ -196,7 +233,7 @@ for b in master master HEAD refs/heads/x; do
     fi
 done
 
-head_ "15. shell portability"
+head_ "16. shell portability"
 if dash -n "$G" 2>/dev/null; then ok "parses under dash"; else bad "dash rejects the script"; fi
 if sh -n "$G" 2>/dev/null; then ok "parses under /bin/sh"; else bad "/bin/sh rejects the script"; fi
 

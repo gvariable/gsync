@@ -17,7 +17,7 @@ mkdir -p "$T/src"; echo payload > "$T/src/f.txt"
 as() { env GSYNC_CONFIG=/nonexistent GSYNC_REMOTE="$T/remote.git" \
            GSYNC_IDENTITY="$T/home/a/.config/gsync/key.age" \
            GSYNC_CACHE="$T/home/a/.cache/gsync/repo" "$G" "$@"; }
-sha() { git --git-dir="$T/remote.git" rev-parse --verify -q refs/heads/scratch/default || true; }
+sha() { git --git-dir="$T/remote.git" rev-parse --verify -q refs/heads/scratch || true; }
 
 # Run the push in a subshell that exits immediately, so the reaper is orphaned
 # exactly the way it would be if the user closed their terminal.
