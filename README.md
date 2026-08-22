@@ -64,7 +64,6 @@ gsync doctor                      # 依赖检测
 ## 实现
 
 `tar | gzip | age` 的结果作为单个 blob `p`，装进一个 orphan commit
-（author/committer/message 全为 `x`），force-push 到你那条分支。全程 git plumbing，不需要 worktree。
 
 GC：push 后 fork 一个脱离终端的进程，TTL 到期删分支；删之前校验 ref 仍指向自己那个 commit， 否则跳过 —— 不然会删掉别人在这期间 `-f` 推的内容。兜底是下次 push 直接覆盖。
 
@@ -73,7 +72,7 @@ GC：push 后 fork 一个脱离终端的进程，TTL 到期删分支；删之前
 
 **删除不等于消失。** force-push 覆盖或删分支后，commit 仍可经 SHA 从 web/API 读到；CFOR 让 fork network 里的对象更难清掉；删库重建要 owner 权限，不算常规手段。 所以 TTL 和 `clear` 只为整洁，**不提供机密性** —— 机密性完全由 age 承担，没有第二层。
 
-只有 payload 是加密的，**分支名、时间、大小、pusher 身份都公开**（`api.github.com/users/<user>/events` 会列出 PushEvent）。commit message 和 author/committer 已固定为 `x`，不会泄露真实姓名和邮箱。相应地，别传绝对不能泄露的东西。
+只有 payload 是加密的，**分支名、时间、大小、pusher 身份都公开**（`api.github.com/users/<user>/events` 会列出 PushEvent）。commit message 不会泄露真实姓名、邮箱或 payload 内容。
 
 撤销不追溯：从 `recipients.txt` 删掉某人只对后续 push 生效，他仍能解开此前推过的内容。
 

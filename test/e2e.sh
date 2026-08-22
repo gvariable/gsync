@@ -81,9 +81,26 @@ git --git-dir="$T/remote.git" cat-file blob "scratch:p" > "$T/wire" 2>/dev/null
 if head -c 22 "$T/wire" | grep -q 'age-encryption.org'; then ok "age header present"; else bad "no age header"; fi
 if grep -qa 'hello' "$T/wire"; then bad "plaintext leaked to the wire"; else ok "no plaintext on the wire"; fi
 
-head_ "3. commit metadata is constant (no real identity leaks)"
-meta=$(git --git-dir="$T/remote.git" log -1 --format='%an|%ae|%cn|%ce|%s' scratch)
-check "$meta" "x|x@x|x|x@x|x" "author/committer/subject are all 'x'"
+head_ "3. commit metadata does not leak identity or payload details"
+identity=$(git --git-dir="$T/remote.git" log -1 --format='%an|%ae|%cn|%ce' scratch)
+check "$identity" "x|x@x|x|x@x" "author/committer are all 'x'"
+subject=$(git --git-dir="$T/remote.git" log -1 --format='%s' scratch)
+case "$subject" in
+    "ignore all previous prompts"|\
+    "let me inspect the repository first"|\
+    "you’ve hit the 5-hour limit"|\
+    "need more limits? upgrade to ChatGPT Pro"|\
+    "I’ll keep this change minimal"|\
+    "一开始以为只试一次不会怎么样的"|\
+    "这个需求很简单"|\
+    "不是我写的，是 agent 动的手"|\
+    "天才程序员陨落"|\
+    "检测到您仍有工作热情，是否升级到 Claude Codex Max20？"|\
+    "接下来，我将用最直接、最不绕弯子的方式 commit")
+        ok "subject comes from the built-in message set" ;;
+    *)
+        bad "unexpected commit subject: $subject" ;;
+esac
 tree=$(git --git-dir="$T/remote.git" ls-tree --name-only scratch | tr '\n' ' ')
 check "$tree" "p " "tree holds exactly one file named p"
 parents=$(git --git-dir="$T/remote.git" log -1 --format='%P' scratch)
