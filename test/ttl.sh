@@ -14,7 +14,7 @@ printf '# r\n%s\n' "$(age-keygen -y "$T/home/a/.config/gsync/key.age")" > recipi
 git add -A; git -c user.email=t@t -c user.name=t commit -qm init; git push -q "$T/remote.git" master
 mkdir -p "$T/src"; echo payload > "$T/src/f.txt"
 
-as() { env GSYNC_CONFIG=/nonexistent GSYNC_REMOTE="$T/remote.git" \
+as() { env GSYNC_CONFIG=/nonexistent GSYNC_BRANCH=scratch GSYNC_REMOTE="$T/remote.git" \
            GSYNC_IDENTITY="$T/home/a/.config/gsync/key.age" \
            GSYNC_CACHE="$T/home/a/.cache/gsync/repo" "$G" "$@"; }
 sha() { git --git-dir="$T/remote.git" rev-parse --verify -q refs/heads/scratch || true; }

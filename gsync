@@ -23,7 +23,7 @@ CONFIG="${GSYNC_CONFIG:-$HOME/.config/gsync/config}"
 : "${GSYNC_IDENTITY:=$HOME/.config/gsync/key.age}"
 : "${GSYNC_CACHE:=$HOME/.cache/gsync/repo}"
 : "${GSYNC_TTL:=10m}"
-: "${GSYNC_BRANCH:=scratch}"
+: "${GSYNC_BRANCH:=}"
 
 # GitHub hard-rejects blobs over 100MB; stop well short of it.
 MAX_BYTES=94371840
@@ -89,9 +89,11 @@ detach() {
 
 check_branch() {
     case "$1" in
-        "") die "empty branch name" ;;
+        "") die "no branch configured. Run: gsync init <your-name>  (or pass --branch)" ;;
         main|master|HEAD) die "refusing to use '$1' as a transfer branch" ;;
         refs/*) die "pass a branch name, not a full ref: $1" ;;
+        -*|.*) die "bad branch name: $1 (cannot start with '-' or '.')" ;;
+        *[!A-Za-z0-9._/-]*) die "bad branch name: $1 (use letters, digits, . _ / -)" ;;
     esac
 }
 
@@ -162,9 +164,69 @@ git_add_to_tar() {
         || die "could not add Git files to archive"
 }
 
+# Update only the GSYNC_BRANCH line of the config, leaving every other setting
+# byte for byte intact.  Shell builtins only: this script has no sed/awk/mv.
+set_config_branch() {
+    new=$1
+    if [ ! -f "$CONFIG" ]; then
+        mkdir -p "$(dirname "$CONFIG")"
+        cat > "$CONFIG" <<EOF
+# gsync config. Environment variables take precedence over these defaults.
+: "\${GSYNC_REPO:=$GSYNC_REPO}"
+: "\${GSYNC_TTL:=$GSYNC_TTL}"
+: "\${GSYNC_IDENTITY:=$GSYNC_IDENTITY}"
+: "\${GSYNC_BRANCH:=$new}"
+EOF
+        note "created config:   $CONFIG"
+        note "branch:           $new"
+        return 0
+    fi
+
+    # A redirect, not a pipeline: the loop runs in this shell, so found and old
+    # survive it.  The whole file is held in memory, so no temp file is needed.
+    found=0; old=""; out=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *GSYNC_BRANCH:=*)
+                found=1
+                v=${line#*GSYNC_BRANCH:=}
+                old=${v%\}\"*}
+                line=': "${GSYNC_BRANCH:='"$new"'}"'
+                ;;
+        esac
+        out="$out$line
+"
+    done < "$CONFIG"
+
+    if [ "$found" -eq 0 ]; then
+        # Every line assigns with :=, first one wins, so appending only takes
+        # effect when the setting was genuinely absent - which is the case here.
+        printf ': "${GSYNC_BRANCH:=%s}"\n' "$new" >> "$CONFIG" \
+            || die "could not update $CONFIG"
+        note "branch:           $new (added to $CONFIG)"
+    elif [ "$old" = "$new" ]; then
+        note "branch:           $new (unchanged)"
+    else
+        printf '%s' "$out" > "$CONFIG" || die "could not update $CONFIG"
+        note "branch:           $old -> $new"
+    fi
+}
+
 # ---------------------------------------------------------------- init
 
 cmd_init() {
+    branch=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -*) die "unknown option: $1" ;;
+            *) [ -z "$branch" ] || die "usage: gsync init <branch>"; branch="$1"; shift ;;
+        esac
+    done
+    [ -n "$branch" ] || die "usage: gsync init <branch>
+       <branch> is your own transfer branch. Use your own name (e.g. alice) so
+       you and your teammates never overwrite each other's content."
+    check_branch "$branch"
+
     need age-keygen
     mkdir -p "$(dirname "$GSYNC_IDENTITY")"
     if [ -f "$GSYNC_IDENTITY" ]; then
@@ -175,16 +237,7 @@ cmd_init() {
         note "created identity: $GSYNC_IDENTITY"
     fi
 
-    if [ ! -f "$CONFIG" ]; then
-        mkdir -p "$(dirname "$CONFIG")"
-        cat > "$CONFIG" <<EOF
-# gsync config. Environment variables take precedence over these defaults.
-: "\${GSYNC_REPO:=$GSYNC_REPO}"
-: "\${GSYNC_TTL:=$GSYNC_TTL}"
-: "\${GSYNC_IDENTITY:=$GSYNC_IDENTITY}"
-EOF
-        note "created config:   $CONFIG"
-    fi
+    set_config_branch "$branch"
 
     note ""
     note "Send this public key to the repo owner, to be added to recipients.txt:"
@@ -204,12 +257,14 @@ cmd_push() {
             --include-ignored) include_ignored=1; shift ;;
             --ttl) [ "$2" != "$SENTINEL" ] || die "--ttl needs a value"; ttl="$2"; shift 2 ;;
             --ttl=*) ttl="${1#--ttl=}"; shift ;;
+            -b|--branch) [ "$2" != "$SENTINEL" ] || die "--branch needs a value"; branch="$2"; shift 2 ;;
+            --branch=*) branch="${1#--branch=}"; shift ;;
             -*) die "unknown option: $1" ;;
             *) set -- "$@" "$1"; shift ;;
         esac
     done
     shift
-    [ $# -gt 0 ] || die "nothing to push. Usage: gsync push [--ttl 10m] [--force] <path>..."
+    [ $# -gt 0 ] || die "nothing to push. Usage: gsync push [-b <branch>] [--ttl 10m] [--force] <path>..."
 
     need git; need tar; need xargs; need gzip; need age
     secs=$(parse_ttl "$ttl")
@@ -296,7 +351,11 @@ cmd_push() {
         detach sh -c 'sleep "$1"; exec "$2" _reap "$3" "$4"' sh "$secs" "$SELF" "$branch" "$commit"
         note "auto-clear in $ttl"
     fi
-    note "pull with: gsync pull [dest]"
+    if [ "$branch" = "$GSYNC_BRANCH" ]; then
+        note "pull with: gsync pull [dest]"
+    else
+        note "pull with: gsync pull --branch $branch [dest]"
+    fi
 }
 
 # ---------------------------------------------------------------- pull
@@ -306,6 +365,8 @@ cmd_pull() {
     dest=""
     while [ $# -gt 0 ]; do
         case "$1" in
+            -b|--branch) [ $# -ge 2 ] || die "--branch needs a value"; branch="$2"; shift 2 ;;
+            --branch=*) branch="${1#--branch=}"; shift ;;
             --) shift ;;
             -*) die "unknown option: $1" ;;
             *) dest="$1"; shift ;;
@@ -338,7 +399,13 @@ cmd_pull() {
 
 cmd_status() {
     branch="$GSYNC_BRANCH"
-    [ $# -eq 0 ] || die "usage: gsync status"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -b|--branch) [ $# -ge 2 ] || die "--branch needs a value"; branch="$2"; shift 2 ;;
+            --branch=*) branch="${1#--branch=}"; shift ;;
+            *) die "usage: gsync status [--branch <name>]" ;;
+        esac
+    done
     need git
     check_branch "$branch"
     setup_cache
@@ -359,7 +426,13 @@ cmd_status() {
 
 cmd_clear() {
     branch="$GSYNC_BRANCH"
-    [ $# -eq 0 ] || die "usage: gsync clear"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -b|--branch) [ $# -ge 2 ] || die "--branch needs a value"; branch="$2"; shift 2 ;;
+            --branch=*) branch="${1#--branch=}"; shift ;;
+            *) die "usage: gsync clear [--branch <name>]" ;;
+        esac
+    done
     need git
     check_branch "$branch"
     setup_cache
@@ -383,7 +456,8 @@ cmd_doctor() {
     note "gsync $VERSION"
     note "repo:     $GSYNC_REPO"
     note "remote:   $GSYNC_REMOTE"
-    note "identity: $GSYNC_IDENTITY$([ -f "$GSYNC_IDENTITY" ] && echo "" || echo "  (MISSING - run: gsync init)")"
+    note "identity: $GSYNC_IDENTITY$([ -f "$GSYNC_IDENTITY" ] && echo "" || echo "  (MISSING - run: gsync init <your-name>)")"
+    note "branch:   ${GSYNC_BRANCH:-(none - run: gsync init <your-name>)}"
     note ""
     note "dependencies:"
     for t in git tar gzip xargs age age-keygen curl; do
@@ -414,18 +488,25 @@ cmd_doctor() {
     done
 }
 
-# ---------------------------------------------------------------- master
+# ---------------------------------------------------------------- main
 
 usage() {
     cat >&2 <<'EOF'
 gsync - one-shot relay into an air-gapped network via a public GitHub repo
 
-  gsync init                                    generate an age identity, print your public key
-  gsync push [--ttl 10m] [-f] [--include-ignored] <path>...  encrypt and push
-  gsync pull [dest]                             fetch, decrypt, extract (default: .)
-  gsync status                                  what is currently on the branch
-  gsync clear                                   delete the branch
-  gsync doctor                                  check dependencies and connectivity
+  gsync init <branch>              generate an age identity, print your public key
+                                   <branch> is your own transfer branch: use your own
+                                   name (e.g. alice) so you and your teammates never
+                                   overwrite each other's content
+  gsync push [opts] <path>...      encrypt and push
+                                   opts: [-b <branch>] [--ttl 10m] [-f] [--include-ignored]
+  gsync pull [-b <branch>] [dest]  fetch, decrypt, extract (default: .)
+  gsync status [-b <branch>]       what is currently on the branch
+  gsync clear [-b <branch>]        delete the branch
+  gsync doctor                     check dependencies and connectivity
+
+Push and pull default to the branch stored by init; -b/--branch overrides it,
+which is how you fetch what a teammate pushed to theirs.
 
 Everything pushed is permanently public. Deleting a branch does not remove the
 objects from GitHub. Encryption is the only thing protecting the content.

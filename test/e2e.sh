@@ -16,7 +16,7 @@ head_() { printf '\n== %s\n' "$*"; }
 as() {
     u=$1; shift
     env GSYNC_CONFIG=/nonexistent \
-        ${GSYNC_BRANCH:+GSYNC_BRANCH="$GSYNC_BRANCH"} \
+        GSYNC_BRANCH="${GSYNC_BRANCH-scratch}" \
         GSYNC_REMOTE="$T/remote.git" \
         GSYNC_IDENTITY="$T/home/$u/.config/gsync/key.age" \
         GSYNC_CACHE="$T/home/$u/.cache/gsync/repo" \
@@ -224,7 +224,7 @@ as bob pull "$T/d-git-sub" >/dev/null 2>&1
 [ -f "$T/d-git-sub/keep/kept.txt" ] && ok "Git subdirectory keeps basename layout" || bad "Git subdirectory layout changed"
 
 head_ "15. dangerous branch names are refused"
-for b in master master HEAD refs/heads/x; do
+for b in main master HEAD refs/heads/x; do
     err=$(GSYNC_BRANCH="$b" as alice push --ttl 0 "$T/src/a.txt" 2>&1 || true)
     if printf '%s' "$err" | grep -qE 'refusing|not a full ref'; then
         ok "GSYNC_BRANCH=$b refused"
@@ -232,8 +232,72 @@ for b in master master HEAD refs/heads/x; do
         bad "GSYNC_BRANCH=$b was accepted: $err"
     fi
 done
+err=$(GSYNC_BRANCH= as alice push --ttl 0 "$T/src/a.txt" 2>&1 || true)
+case "$err" in
+    *"no branch configured"*) ok "an unconfigured branch says how to fix it" ;;
+    *) bad "unhelpful unconfigured error: $err" ;;
+esac
 
-head_ "16. shell portability"
+head_ "16. --branch overrides the configured branch on every command"
+as alice push --ttl 0 --force "$T/src" >/dev/null 2>&1
+default_sha=$(branch_sha)
+# as() exports GSYNC_BRANCH=scratch, so this also proves the flag beats the env.
+as alice push --ttl 0 --force --branch scratch3 "$T/src/a.txt" >/dev/null 2>&1
+[ -n "$(branch_sha scratch3)" ] && ok "push --branch created the alternate branch" || bad "push --branch did nothing"
+check "$(branch_sha)" "$default_sha" "push --branch left the default branch alone"
+rm -rf "$T/d-flag"; mkdir -p "$T/d-flag"
+as bob pull -b scratch3 "$T/d-flag" >/dev/null 2>&1
+[ -f "$T/d-flag/a.txt" ] && ok "pull -b fetches the alternate branch" || bad "pull -b failed"
+out=$(as alice status --branch=scratch3 2>&1 || true)
+case "$out" in *scratch3*) ok "status --branch=x reports the alternate branch" ;; *) bad "status --branch=x said: $out" ;; esac
+as alice clear -b scratch3 >/dev/null 2>&1
+check "$(branch_sha scratch3)" "" "clear -b removed the alternate branch"
+check "$(branch_sha)" "$default_sha" "clear -b left the default branch alone"
+# The sentinel rotation is what lets options follow the paths.
+as alice push --ttl 0 --force "$T/src/a.txt" -b scratch4 >/dev/null 2>&1
+[ -n "$(branch_sha scratch4)" ] && ok "-b after the paths still parses" || bad "-b after the paths was lost"
+as alice clear -b scratch4 >/dev/null 2>&1
+
+head_ "17. init records the branch in the config"
+IT="$T/init"; rm -rf "$IT"; mkdir -p "$IT"
+init_as() { env GSYNC_CONFIG="$IT/config" GSYNC_IDENTITY="$IT/key.age" "$G" "$@"; }
+
+err=$(init_as init 2>&1 || true)
+case "$err" in *"<branch>"*) ok "bare init explains that it needs a branch" ;; *) bad "unhelpful init error: $err" ;; esac
+[ ! -f "$IT/key.age" ] && ok "a rejected init generates no key" || bad "a rejected init left a key behind"
+err=$(init_as init master 2>&1 || true)
+case "$err" in *refusing*) ok "init master is refused" ;; *) bad "init master was accepted: $err" ;; esac
+err=$(init_as init "my branch" 2>&1 || true)
+case "$err" in *"bad branch name"*) ok "init rejects a name containing a space" ;; *) bad "spaced name accepted: $err" ;; esac
+
+init_as init alice >/dev/null 2>&1
+grep -qF ': "${GSYNC_BRANCH:=alice}"' "$IT/config" && ok "init wrote the branch" || bad "branch missing from a fresh config"
+for v in GSYNC_REPO GSYNC_TTL GSYNC_IDENTITY; do
+    grep -q "$v" "$IT/config" || bad "fresh config is missing $v"
+done
+ok "fresh config still carries repo, ttl and identity"
+
+grep -v GSYNC_BRANCH "$IT/config" > "$IT/before"
+out=$(init_as init bob 2>&1)
+grep -qF ': "${GSYNC_BRANCH:=bob}"' "$IT/config" && ok "re-running init rewrote the branch" || bad "branch was not updated to bob"
+case "$out" in *"alice -> bob"*) ok "init reports the change" ;; *) bad "no transition note: $out" ;; esac
+grep -v GSYNC_BRANCH "$IT/config" > "$IT/after"
+if diff "$IT/before" "$IT/after" >/dev/null 2>&1; then ok "every other config line survived byte for byte"; else bad "init clobbered other config lines"; fi
+out=$(init_as init bob 2>&1)
+case "$out" in *unchanged*) ok "re-init with the same branch is a no-op" ;; *) bad "no unchanged note: $out" ;; esac
+
+# An upgrade from a config written before the branch was a setting.
+printf '# old\n: "${GSYNC_REPO:=x/y}"\n: "${GSYNC_TTL:=5m}"\n' > "$IT/config"
+init_as init dave >/dev/null 2>&1
+grep -qF ': "${GSYNC_BRANCH:=dave}"' "$IT/config" && ok "branch appended to a pre-branch config" || bad "migration append failed"
+grep -qF ': "${GSYNC_TTL:=5m}"' "$IT/config" && ok "migration preserved the existing settings" || bad "migration lost GSYNC_TTL"
+
+# The read loop has to cope with a file whose last line has no newline.
+printf '# old\n: "${GSYNC_BRANCH:=old}"' > "$IT/config"
+init_as init eve >/dev/null 2>&1
+grep -qF ': "${GSYNC_BRANCH:=eve}"' "$IT/config" && ok "config without a trailing newline is handled" || bad "unterminated last line broke the rewrite"
+
+head_ "18. shell portability"
 if dash -n "$G" 2>/dev/null; then ok "parses under dash"; else bad "dash rejects the script"; fi
 if sh -n "$G" 2>/dev/null; then ok "parses under /bin/sh"; else bad "/bin/sh rejects the script"; fi
 
