@@ -84,8 +84,11 @@ if head -c 22 "$T/wire" | grep -q 'age-encryption.org'; then ok "age header pres
 if grep -qa 'hello' "$T/wire"; then bad "plaintext leaked to the wire"; else ok "no plaintext on the wire"; fi
 
 head_ "3. commit metadata does not leak identity or payload details"
+# The email is the only thing GitHub attributes a commit by, so it must sit in
+# a domain no account can ever verify.  x@x used to be a real account's.
+an=$(git --git-dir="$T/remote.git" log -1 --format='%an' scratch)
 emails=$(git --git-dir="$T/remote.git" log -1 --format='%ae|%ce' scratch)
-check "$emails" "x@x|x@x" "author/committer emails stay unattributable"
+check "$emails" "$an@invalid|$an@invalid" "emails sit in the unclaimable .invalid TLD"
 # Author, subject and filename have to be one intact row of gsync's own cover
 # table; grepping the script keeps this test from duplicating the list.
 triple="$(git --git-dir="$T/remote.git" log -1 --format='%an|%s' scratch)|$(payload_name)"
