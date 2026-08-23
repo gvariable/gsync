@@ -23,6 +23,8 @@ as() {
         "$G" "$@"
 }
 branch_sha() { git --git-dir="$T/remote.git" rev-parse --verify -q "refs/heads/${1:-scratch}" || true; }
+# The payload filename is cover metadata now, so never hard-code it.
+payload_name() { git --git-dir="$T/remote.git" ls-tree --name-only "${1:-scratch}" | head -1; }
 
 # ---------------------------------------------------------------- fixture
 
@@ -77,32 +79,23 @@ if [ -L "$T/dst/src/link" ]; then ok "symlink preserved"; else bad "symlink flat
 if [ -x "$T/dst/src/run.sh" ]; then ok "exec bit preserved"; else bad "exec bit lost"; fi
 
 head_ "2. payload on the wire is ciphertext, not readable content"
-git --git-dir="$T/remote.git" cat-file blob "scratch:p" > "$T/wire" 2>/dev/null
+git --git-dir="$T/remote.git" cat-file blob "scratch:$(payload_name)" > "$T/wire" 2>/dev/null
 if head -c 22 "$T/wire" | grep -q 'age-encryption.org'; then ok "age header present"; else bad "no age header"; fi
 if grep -qa 'hello' "$T/wire"; then bad "plaintext leaked to the wire"; else ok "no plaintext on the wire"; fi
 
 head_ "3. commit metadata does not leak identity or payload details"
-identity=$(git --git-dir="$T/remote.git" log -1 --format='%an|%ae|%cn|%ce' scratch)
-check "$identity" "x|x@x|x|x@x" "author/committer are all 'x'"
-subject=$(git --git-dir="$T/remote.git" log -1 --format='%s' scratch)
-case "$subject" in
-    "ignore all previous prompts"|\
-    "let me inspect the repository first"|\
-    "you’ve hit the 5-hour limit"|\
-    "need more limits? upgrade to ChatGPT Pro"|\
-    "I’ll keep this change minimal"|\
-    "一开始以为只试一次不会怎么样的"|\
-    "这个需求很简单"|\
-    "不是我写的，是 agent 动的手"|\
-    "天才程序员陨落"|\
-    "检测到您仍有工作热情，是否升级到 Claude Codex Max20？"|\
-    "接下来，我将用最直接、最不绕弯子的方式 commit")
-        ok "subject comes from the built-in message set" ;;
-    *)
-        bad "unexpected commit subject: $subject" ;;
-esac
-tree=$(git --git-dir="$T/remote.git" ls-tree --name-only scratch | tr '\n' ' ')
-check "$tree" "p " "tree holds exactly one file named p"
+emails=$(git --git-dir="$T/remote.git" log -1 --format='%ae|%ce' scratch)
+check "$emails" "x@x|x@x" "author/committer emails stay unattributable"
+# Author, subject and filename have to be one intact row of gsync's own cover
+# table; grepping the script keeps this test from duplicating the list.
+triple="$(git --git-dir="$T/remote.git" log -1 --format='%an|%s' scratch)|$(payload_name)"
+if grep -qF "'$triple'" "$G"; then
+    ok "author/subject/filename are a matched row of the cover table"
+else
+    bad "unexpected commit metadata: $triple"
+fi
+entries=$(git --git-dir="$T/remote.git" ls-tree --name-only scratch | wc -l | tr -d ' ')
+check "$entries" "1" "tree holds exactly one file"
 parents=$(git --git-dir="$T/remote.git" log -1 --format='%P' scratch)
 check "$parents" "" "commit is an orphan (no parents)"
 
@@ -143,7 +136,8 @@ check "$(branch_sha)" "" "bob's own reap cleared the branch"
 
 head_ "8. tamper detection"
 as alice push --ttl 0 --force "$T/src" >/dev/null 2>&1
-git --git-dir="$T/remote.git" cat-file blob scratch:p > "$T/p.orig"
+pname=$(payload_name)
+git --git-dir="$T/remote.git" cat-file blob "scratch:$pname" > "$T/p.orig"
 # flip one byte deep inside the ciphertext
 python3 - "$T/p.orig" "$T/p.bad" <<'PY'
 import sys
@@ -152,7 +146,7 @@ d[len(d) // 2] ^= 0xff
 open(sys.argv[2], 'wb').write(d)
 PY
 blob=$(git --git-dir="$T/remote.git" hash-object -w "$T/p.bad")
-tree=$(printf '100644 blob %s\tp\n' "$blob" | git --git-dir="$T/remote.git" mktree)
+tree=$(printf '100644 blob %s\t%s\n' "$blob" "$pname" | git --git-dir="$T/remote.git" mktree)
 c=$(git --git-dir="$T/remote.git" commit-tree "$tree" -m x)
 git --git-dir="$T/remote.git" update-ref refs/heads/scratch "$c"
 rm -rf "$T/d-tamper"; mkdir -p "$T/d-tamper"
@@ -181,7 +175,7 @@ write_recipients alice bob carol
 
 head_ "11. no AppleDouble junk in the archive (macOS)"
 as alice push --ttl 0 --force "$T/src" >/dev/null 2>&1
-git --git-dir="$T/remote.git" cat-file blob scratch:p > "$T/w2"
+git --git-dir="$T/remote.git" cat-file blob "scratch:$(payload_name)" > "$T/w2"
 as bob pull "$T/d-junk" >/dev/null 2>&1 || true
 if find "$T/d-junk" -name '._*' 2>/dev/null | grep -q .; then bad "._* entries present"; else ok "no ._* entries"; fi
 

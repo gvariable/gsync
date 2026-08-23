@@ -63,7 +63,7 @@ gsync doctor                      # 依赖检测
 
 ## 实现
 
-`tar | gzip | age` 的结果作为单个 blob `p`，装进一个 orphan commit
+`tar | gzip | age` 的结果作为单个 blob 装进一个 orphan commit，force-push 到指定分支。
 
 GC：push 后 fork 一个脱离终端的进程，TTL 到期删分支；删之前校验 ref 仍指向自己那个 commit， 否则跳过 —— 不然会删掉别人在这期间 `-f` 推的内容。兜底是下次 push 直接覆盖。
 
@@ -72,8 +72,7 @@ GC：push 后 fork 一个脱离终端的进程，TTL 到期删分支；删之前
 
 **删除不等于消失。** force-push 覆盖或删分支后，commit 仍可经 SHA 从 web/API 读到；CFOR 让 fork network 里的对象更难清掉；删库重建要 owner 权限，不算常规手段。 所以 TTL 和 `clear` 只为整洁，**不提供机密性** —— 机密性完全由 age 承担，没有第二层。
 
-只有 payload 是加密的，**分支名、时间、大小、pusher 身份都公开**（`api.github.com/users/<user>/events` 会列出 PushEvent）。commit message 不会泄露真实姓名、邮箱或 payload 内容。
-
+只有 payload 是加密的，**分支名、时间、大小、pusher 身份都公开**（`api.github.com/users/<user>/events` 会列出 PushEvent）。但 commit 不泄露真实姓名、邮箱或 payload 内容。
 撤销不追溯：从 `recipients.txt` 删掉某人只对后续 push 生效，他仍能解开此前推过的内容。
 
 其它取舍：不用 openssl（macOS 上是 LibreSSL，`-pbkdf2` 未必可用且会静默退化到 MD5 的 `EVP_BytesToKey`；age 自带 AEAD，省掉手拼 encrypt-then-MAC）。不用 Actions 做 GC（cron 延迟大，且 public repo 60 天无 push 会禁用 scheduled workflow）。GitHub ToS 不允许拿 GitHub 当文件存储／CDN，低频小体积自用尚可，别当同步盘。
